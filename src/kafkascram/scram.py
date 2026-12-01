@@ -37,7 +37,7 @@ def parse_sasl_frame(data):
     if len(data) < 4:
         raise ValueError("sasl frame needs a four byte length prefix")
     length = int.from_bytes(data[:4], "big")
-    if length > len(data) - 4:
+    if length != len(data) - 4:
         raise ValueError("sasl frame length does not match the payload")
     return {"length": length, "payload": bytes(data[4:])}
 
@@ -87,12 +87,15 @@ def parse_client_first(message):
         fields[name] = value
     if "n" not in fields or "r" not in fields:
         raise ValueError("client first needs n= and r=")
-    username = fields["n"]
+    username = _unescape(fields["n"])
     if not username:
         raise ValueError("client first needs a username")
     nonce = fields["r"]
-    if len(nonce) < 1:
+    if len(nonce) < 8:
         raise ValueError("client nonce is too short")
+    for char in nonce:
+        if not ("!" <= char <= "~") or char == ",":
+            raise ValueError("client nonce must be printable ASCII without space or comma")
     return {
         "flag": flag,
         "authzid": authzid[2:] if authzid else "",
@@ -118,12 +121,12 @@ def parse_server_first(message):
         if required not in fields:
             raise ValueError("server first is incomplete")
     try:
-        salt = base64.b64decode(fields["s"])
+        salt = base64.b64decode(fields["s"], validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("server salt must be base64") from exc
     if not salt:
         raise ValueError("server salt must not be empty")
-    if not fields["i"].isdigit():
+    if not fields["i"].isascii() or not fields["i"].isdigit():
         raise ValueError("iteration count must be digits")
     iterations = int(fields["i"])
     if iterations <= 0:
@@ -142,7 +145,7 @@ def salted_password(password, salt, iterations):
     if iterations <= 0:
         raise ValueError("iteration count must be positive")
     return hashlib.pbkdf2_hmac(
-        HASH_NAME, password.encode("utf-8"), bytes(salt), iterations, 32
+        HASH_NAME, password.encode("utf-8"), bytes(salt), iterations, KEY_LENGTH
     )
 
 
@@ -164,7 +167,7 @@ def _proof(materials, auth_message):
     stored_key = materials["stored_key"]
     client_key = materials["client_key"]
     signature = _hmac(stored_key, auth_message)
-    proof = signature
+    proof = bytes(a ^ b for a, b in zip(client_key, signature))
     server_signature = _hmac(materials["server_key"], auth_message)
     return proof, server_signature
 
@@ -180,7 +183,7 @@ def build_client_final(materials, client_first_bare, server_first, nonce):
     if not isinstance(nonce, str) or not nonce:
         raise ValueError("nonce must be a non-empty string")
     without_proof = f"c={CHANNEL_BINDING},r={nonce}"
-    auth_message = f"{server_first},{without_proof}"
+    auth_message = f"{client_first_bare},{server_first},{without_proof}"
     proof, server_signature = _proof(materials, auth_message)
     return {
         "message": f"{without_proof},p={base64.b64encode(proof).decode('ascii')}",
@@ -208,6 +211,8 @@ def parse_client_final(message, expected_nonce):
             raise ValueError("client final is incomplete")
     if fields["c"] != CHANNEL_BINDING:
         raise ValueError("client final channel binding must be biws")
+    if fields["r"] != expected_nonce:
+        raise ValueError("client final nonce does not match the server nonce")
     try:
         proof = base64.b64decode(fields["p"], validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -260,7 +265,9 @@ def authenticate(frame, config, state):
         return _fail("user")
     if client["nonce"] in used:
         return _fail("nonce")
-    if iterations < minimum:
+    if not isinstance(minimum, int) or not isinstance(maximum, int):
+        raise ValueError("iteration policy bounds are invalid")
+    if not minimum <= iterations <= maximum:
         return _fail("iterations")
 
     server_nonce = client["nonce"] + suffix
@@ -286,9 +293,9 @@ def authenticate(frame, config, state):
 
     auth_message = f"{client['bare']},{server_first},{final['without_proof']}"
     expected_proof, server_signature = _proof(materials, auth_message)
-    used.append(client["nonce"])
     if not hmac.compare_digest(expected_proof, final["proof"]):
         return _fail("proof")
+    used.append(client["nonce"])
     return {
         "ok": True,
         "reason": None,
